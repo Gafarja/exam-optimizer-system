@@ -7,6 +7,7 @@ const formatter = require('./formatter');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const COOKIE_NAME = 'exam_optimizer_session';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 
@@ -18,6 +19,52 @@ let activeUserToken = null;
 let activeUserProfile = null;
 
 const upload = multer({ storage: multer.memoryStorage() });
+
+function parseSessionCookie(req) {
+    const cookieHeader = req.headers.cookie || '';
+    const cookies = {};
+
+    for (const part of cookieHeader.split(';')) {
+        const [rawKey, ...rawValueParts] = part.split('=');
+        const key = rawKey && rawKey.trim();
+        if (!key) continue;
+        const value = rawValueParts.join('=').trim();
+        cookies[key] = value ? decodeURIComponent(value) : '';
+    }
+
+    if (!cookies[COOKIE_NAME]) return null;
+
+    try {
+        return JSON.parse(cookies[COOKIE_NAME]);
+    } catch (error) {
+        console.warn('Session cookie parsing failed:', error.message);
+        return null;
+    }
+}
+
+function setSessionUser(res, user) {
+    const safeUser = {
+        id: user?.id || null,
+        email: user?.email || null,
+        user_metadata: user?.user_metadata || {}
+    };
+
+    res.cookie(COOKIE_NAME, JSON.stringify(safeUser), {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+        maxAge: 1000 * 60 * 60 * 24 * 7,
+        path: '/'
+    });
+}
+
+function clearSessionUser(res) {
+    res.clearCookie(COOKIE_NAME, { path: '/' });
+}
+
+function getCurrentUser(req) {
+    return parseSessionCookie(req) || activeUserProfile;
+}
 
 app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -121,6 +168,8 @@ app.post('/api/login', async (req, res) => {
 
         activeUserToken = data.session.access_token;
         activeUserProfile = data.user;
+        setSessionUser(res, data.user);
+
         const role = data.user.user_metadata.user_role;
 
         if (role === 'teacher') {
@@ -135,12 +184,24 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
+app.post('/api/logout', (req, res) => {
+    activeUserToken = null;
+    activeUserProfile = null;
+    clearSessionUser(res);
+    res.json({ success: true, message: 'Logged out successfully.' });
+});
+
 function sanitizeFileName(name) {
     return String(name || 'document').replace(/\s+/g, '_').replace(/[^a-zA-Z0-9_.-]/g, '_');
 }
 
 app.post('/api/upload-exam', upload.any(), async (req, res) => {
     try {
+        const currentUser = getCurrentUser(req);
+        if (!currentUser || !currentUser.id) {
+            return res.status(401).json({ error: 'Authentication required. Please log in again.' });
+        }
+
         const files = req.files || [];
         let metadataList = [];
 
@@ -172,8 +233,8 @@ app.post('/api/upload-exam', upload.any(), async (req, res) => {
             return res.status(400).json({ error: 'Document metadata does not match uploaded files.' });
         }
 
-        const tId = activeUserProfile ? activeUserProfile.id : '00000000-0000-0000-0000-000000000000';
-        const tName = activeUserProfile?.user_metadata?.full_name || activeUserProfile?.email || 'The Noble Standard Teacher';
+        const tId = currentUser.id;
+        const tName = currentUser.user_metadata?.full_name || currentUser.email || 'The Noble Standard Teacher';
 
         const uploadedRecords = [];
 
@@ -237,12 +298,16 @@ app.post('/api/upload-exam', upload.any(), async (req, res) => {
 });
 
 app.get('/api/teacher-history', async (req, res) => {
-    if (!activeUserProfile) return res.json([]);
+    const currentUser = getCurrentUser(req);
+    if (!currentUser || !currentUser.id) {
+        return res.json([]);
+    }
+
     try {
         const { data, error } = await supabase
             .from('exams')
             .select('*')
-            .eq('teacher_id', activeUserProfile.id)
+            .eq('teacher_id', currentUser.id)
             .order('created_at', { ascending: false });
 
         if (error) throw error;
@@ -274,8 +339,9 @@ app.get('/api/admin-logs', fetchAllExams);
 
 app.post('/api/delete-exam', async (req, res) => {
     const { examId } = req.body;
+    const currentUser = getCurrentUser(req);
 
-    if (!activeUserProfile) {
+    if (!currentUser || !currentUser.id) {
         return res.status(401).json({ success: false, error: 'Unauthorized access profile.' });
     }
 
@@ -288,8 +354,8 @@ app.post('/api/delete-exam', async (req, res) => {
 
         if (fetchError || !examData) throw new Error('Submission record not found.');
 
-        const userRole = activeUserProfile?.user_metadata?.user_role;
-        if (examData.teacher_id !== activeUserProfile.id && userRole !== 'officer') {
+        const userRole = currentUser?.user_metadata?.user_role;
+        if (examData.teacher_id !== currentUser.id && userRole !== 'officer') {
             return res.status(430).json({ success: false, error: 'Permission denied.' });
         }
 
@@ -444,4 +510,3 @@ app.post('/api/admin/bulk-download', async (req, res) => {
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
 });
-
